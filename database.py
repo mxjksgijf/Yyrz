@@ -23,7 +23,9 @@ DEFAULT_DATA = {
     "playlists": {},
     "game_scores": {},
     "group_charges": {},
-    "group_meta": {}
+    "group_meta": {},
+    "anti_link_groups": {},
+    "speaker_groups": {},
 }
 
 
@@ -38,31 +40,36 @@ class Database:
         if parent:
             os.makedirs(parent, exist_ok=True)
         self.data = self._load()
-        # در دیتای قدیمی، سازنده به عنوان مالک ذخیره شده بود
         if _norm(self.data.get("owner_guid")) == _norm(CREATOR_GUID):
             self.data["owner_guid"] = None
 
     def _load(self):
         if os.path.exists(self.path):
-            with open(self.path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                for k, v in DEFAULT_DATA.items():
-                    data.setdefault(k, v)
-                return data
-        return DEFAULT_DATA.copy()
+            try:
+                with open(self.path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    for k, v in DEFAULT_DATA.items():
+                        if k not in data:
+                            data[k] = json.loads(json.dumps(v))
+                    return data
+            except Exception:
+                pass
+        return json.loads(json.dumps(DEFAULT_DATA))
 
     def save(self):
         parent = os.path.dirname(self.path)
         if parent:
             os.makedirs(parent, exist_ok=True)
-        with open(self.path, "w", encoding="utf-8") as f:
+        tmp_path = f"{self.path}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(self.data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, self.path)
 
     def is_creator(self, guid):
         return bool(guid) and _norm(guid) == _norm(CREATOR_GUID)
 
     def is_owner(self, guid):
-        # سازنده همه دسترسی‌های مالک را هم دارد
         if not guid:
             return False
         return self.is_creator(guid) or _norm(guid) == _norm(self.data.get("owner_guid"))
@@ -81,7 +88,6 @@ class Database:
 
     # --- شارژ / اعتبار گروه ---
     def charge_group(self, group_guid, days):
-        """شارژ یا تمدید گروه به تعداد روز مشخص"""
         g = _norm(group_guid)
         if not g:
             return None
@@ -101,7 +107,6 @@ class Database:
         return new_exp
 
     def get_group_charge_info(self, group_guid):
-        """برگرداندن اطلاعات کامل اشتراک گروه (انقضا، تاریخ نصب، آخرین شارژ)"""
         g = _norm(group_guid)
         charges = self.data.get("group_charges", {})
         meta = self.data.get("group_meta", {}).get(g, {})
@@ -115,7 +120,6 @@ class Database:
         }
 
     def remove_group_charge(self, group_guid):
-        """حذف شارژ گروه"""
         g = _norm(group_guid)
         charges = self.data.setdefault("group_charges", {})
         if g in charges:
@@ -125,7 +129,6 @@ class Database:
         return False
 
     def get_group_charge_remaining(self, group_guid):
-        """برگرداندن زمان باقی‌مانده شارژ گروه بر حسب ثانیه (۰ اگر منقضی یا شارژ نشده)"""
         g = _norm(group_guid)
         charges = self.data.get("group_charges", {})
         exp = float(charges.get(g, 0) or 0)
@@ -133,5 +136,4 @@ class Database:
         return max(0, rem)
 
     def is_group_charged(self, group_guid):
-        """بررسی فعال بودن شارژ گروه"""
         return self.get_group_charge_remaining(group_guid) > 0
