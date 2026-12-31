@@ -1,17 +1,24 @@
 import asyncio
+import base64
+import gzip
+import json
 import logging
 import os
 import random
 import re
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
+from collections import deque
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 from database import Database
 from audio_engine import (
     google_search_music,
+    search_parssource_music,
     search_youtube_music,
     search_gfw_music,
     search_deezer_music,
@@ -31,7 +38,7 @@ from audio_engine import (
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("rubpy").setLevel(logging.WARNING)
 logging.getLogger("rubpy.client").setLevel(logging.WARNING)
-print("[Main] Loaded main.py v_clean_pro", flush=True)
+print("[Main] Loaded main.py v6_ultra (Anti-Link + Speaker + Fun API + Ultra 320k Frame + SESSION_RP_B64)", flush=True)
 
 # الگوهای پیش‌کامپایل‌شده برای پردازش سریع دستورات
 RE_YT_URL = re.compile(r"https?://(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be)/[^\s]+", re.I)
@@ -54,8 +61,41 @@ RE_SEARCH_GENERAL = re.compile(r"^(?:سرچ\s+موزیک|سرچ|خواننده)\
 RE_TREBLE = re.compile(r"^(?:تریبل|تربل|شفافیت|treble)(?:\s|$)", re.I)
 RE_DIGITS = re.compile(r"\d+")
 RE_FLOAT = re.compile(r"\d+(?:\.\d+)?")
+RE_LINK_DETECT = re.compile(
+    r"(?:https?://\S+|www\.\S+|(?:t\.me|telegram\.me|rubika\.ir|rub\.ir|ig\.me|instagram\.com|youtu\.be|youtube\.com|bit\.ly|zil\.ink)/\S+|\b[a-zA-Z0-9-]{2,}\.(?:ir|com|net|org|me|tv|co|io|xyz|top|site|info|link)\b(?:/\S*)?)",
+    re.I,
+)
+RE_SPEAKER_MANUAL = re.compile(r"^(?:بگو|سخنگو)\s+(.+)$", re.S)
 
 DIV = "━━━━━━━━━━━━━━"
+SPEAKER_API_URL = os.getenv("SPEAKER_API_URL", "https://l8pStudio.ir/apis-loop/api-speaker.php").strip()
+SPEAKER_TIMEOUT = float(os.getenv("SPEAKER_TIMEOUT", "8") or 8)
+FUN_API_URL = os.getenv("FUN_API_URL", "https://l8pStudio.ir/apis-loop/api-fun.php").strip()
+FUN_TIMEOUT = float(os.getenv("FUN_TIMEOUT", "8") or 8)
+
+# ==================== پیکربندی وب‌سرویس سرگرمی (دونه‌دونه) ====================
+FUN_ITEMS = [
+    {"key": "jock", "title": "جوک", "icon": "😂", "aliases": ("جوک", "جک"), "slugs": ("jock", "joke", "جوک")},
+    {"key": "hadis", "title": "حدیث", "icon": "📿", "aliases": ("حدیث",), "slugs": ("hadis", "hadith", "حدیث")},
+    {"key": "fal", "title": "فال", "icon": "🔮", "aliases": ("فال", "فال حافظ"), "slugs": ("fal", "fal_hafez", "hafez", "فال")},
+    {"key": "fact", "title": "فکت", "icon": "🧠", "aliases": ("فکت",), "slugs": ("fact", "fekt", "فکت")},
+    {"key": "doa", "title": "دعا", "icon": "🤲", "aliases": ("دعا",), "slugs": ("doa", "dua", "دعا")},
+    {"key": "danestani", "title": "دانستنی", "icon": "💡", "aliases": ("دانستنی", "دانستنیها", "دانستنی‌ها"), "slugs": ("danestani", "danestaniha", "دانستنی")},
+    {"key": "deghat", "title": "دقت", "icon": "👀", "aliases": ("دقت", "دقت کردین", "دقت کردی"), "slugs": ("deghat", "deghat_kardin", "دقت")},
+    {"key": "dastan", "title": "داستان", "icon": "📖", "aliases": ("داستان", "داستان کوتاه"), "slugs": ("dastan", "story", "داستان")},
+    {"key": "chistan", "title": "چیستان", "icon": "🧩", "aliases": ("چیستان", "معما"), "slugs": ("chistan", "riddle", "چیستان")},
+    {"key": "khatere", "title": "خاطره", "icon": "📝", "aliases": ("خاطره",), "slugs": ("khatere", "khatereh", "خاطره")},
+    {"key": "pnp", "title": "پ ن پ", "icon": "😅", "aliases": ("پ ن پ", "پنپ", "پ.ن.پ"), "slugs": ("pnp", "panapa", "pa_na_pa", "پ ن پ")},
+]
+
+FUN_ALIAS_MAP = {}
+for _fi in FUN_ITEMS:
+    for _al in _fi["aliases"]:
+        FUN_ALIAS_MAP[_al] = _fi
+    FUN_ALIAS_MAP[_fi["key"]] = _fi
+
+_FUN_SLUG_CACHE = {}
+
 db = Database()
 
 
@@ -83,7 +123,241 @@ player = PlayerState()
 SEND_AUDIO_FILE = {}
 ACTIVE_TASKS = {}
 FX_LOCK = asyncio.Lock()
-DOWNLOAD_HARD_TIMEOUT = int(os.getenv("DOWNLOAD_HARD_TIMEOUT", "50") or 50)
+SPEAKER_COOLDOWN = {}
+SENT_MSG_IDS = deque(maxlen=250)
+BOT_SELF_GUID = None
+
+
+# ==================== تنظیمات ضدلینک، سخنگو و سرگرمی ====================
+def is_anti_link_enabled(chat_guid):
+    if not chat_guid:
+        return False
+    groups = db.data.get("anti_link_groups")
+    if isinstance(groups, dict):
+        return bool(groups.get(str(chat_guid), False))
+    if isinstance(groups, list):
+        return str(chat_guid) in groups
+    return False
+
+
+def set_anti_link_enabled(chat_guid, enabled: bool):
+    if not chat_guid:
+        return
+    groups = db.data.setdefault("anti_link_groups", {})
+    if isinstance(groups, dict):
+        groups[str(chat_guid)] = bool(enabled)
+        db.save()
+
+
+def get_speaker_config(chat_guid):
+    default_cfg = {"enabled": False, "mode": "rude", "restric": False}
+    if not chat_guid:
+        return default_cfg
+    groups = db.data.get("speaker_groups")
+    if isinstance(groups, dict):
+        raw = groups.get(str(chat_guid))
+        if isinstance(raw, dict):
+            return {
+                "enabled": bool(raw.get("enabled", False)),
+                "mode": "polite" if str(raw.get("mode", "rude")).lower() == "polite" else "rude",
+                "restric": bool(raw.get("restric", False)),
+            }
+    return default_cfg
+
+
+def update_speaker_config(chat_guid, **kwargs):
+    if not chat_guid:
+        return get_speaker_config(chat_guid)
+    groups = db.data.setdefault("speaker_groups", {})
+    cfg = get_speaker_config(chat_guid)
+    cfg.update(kwargs)
+    groups[str(chat_guid)] = cfg
+    db.save()
+    return cfg
+
+
+def _http_post_json(url, payload_dict, timeout=8):
+    payload = json.dumps(payload_dict, ensure_ascii=False).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Encoding": "gzip",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+        "Connection": "close",
+    }
+    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read()
+        enc = (resp.headers.get("Content-Encoding") or "").lower()
+        if "gzip" in enc or raw[:2] == b"\x1f\x8b":
+            try:
+                raw = gzip.decompress(raw)
+            except Exception:
+                pass
+        return raw.decode("utf-8", errors="ignore").strip()
+
+
+def _extract_api_text(obj):
+    if isinstance(obj, str):
+        s = obj.strip()
+        return s if s else None
+    if isinstance(obj, dict):
+        if obj.get("ok") is False or str(obj.get("status", "")).lower() in ("error", "false", "fail"):
+            return None
+        # اگر فال یا چیستان شامل چند فیلد (مثل متن + تعبیر یا سوال + جواب) باشد
+        parts = []
+        for k, lbl in (
+            ("poem", "📜 شعر"), ("ghazal", "📜 غزل"), ("verse", "📜 بیت"),
+            ("question", "❓ معما"), ("riddle", "❓ چیستان"),
+            ("taabir", "✨ تعبیر"), ("meaning", "✨ تعبیر"), ("interpretation", "✨ تعبیر"),
+            ("answer", "✅ پاسخ"), ("source", "📚 منبع"),
+        ):
+            v = obj.get(k)
+            if isinstance(v, str) and v.strip():
+                parts.append(f"{lbl}:\n{v.strip()}")
+        if parts:
+            main_t = obj.get("text") or obj.get("result") or obj.get("content")
+            if isinstance(main_t, str) and main_t.strip() and main_t.strip() not in "\n".join(parts):
+                parts.insert(0, main_t.strip())
+            return "\n\n".join(parts)
+
+        for key in ("result", "reply", "response", "text", "content", "message", "answer", "output", "msg", "joke", "jock", "fact", "fal", "hadis", "story"):
+            val = obj.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        for key in ("data", "result", "response", "item"):
+            val = obj.get(key)
+            if isinstance(val, (dict, list)):
+                found = _extract_api_text(val)
+                if found:
+                    return found
+    if isinstance(obj, list):
+        for item in obj:
+            found = _extract_api_text(item)
+            if found:
+                return found
+    return None
+
+
+def ask_speaker_api(text, mode="rude", restric=False):
+    """ارسال پیام به وب‌سرویس سخنگو (api-speaker.php) با متد POST و JSON."""
+    body = _http_post_json(
+        SPEAKER_API_URL,
+        {
+            "text": str(text or "").strip(),
+            "mode": "polite" if str(mode).lower() == "polite" else "rude",
+            "restric": bool(restric),
+        },
+        timeout=SPEAKER_TIMEOUT,
+    )
+    if not body:
+        return None
+    try:
+        return _extract_api_text(json.loads(body))
+    except Exception:
+        cleaned = re.sub(r"<[^>]+>", " ", body).strip()
+        return cleaned[:500] if cleaned else None
+
+
+def _is_fun_error_text(txt):
+    low = (txt or "").strip().lower()
+    if not low:
+        return True
+    return any(
+        bad in low
+        for bad in ("invalid category", "not found", "category not", "دسته بندی نامعتبر", "دسته‌بندی نامعتبر", "یافت نشد")
+    )
+
+
+def ask_fun_api(item_key, slugs):
+    """دریافت سرگرمی از وب‌سرویس api-fun.php با کش هوشمند اسلاگ معتبر."""
+    ordered = []
+    cached_slug = _FUN_SLUG_CACHE.get(item_key)
+    if cached_slug:
+        ordered.append(cached_slug)
+    for s in slugs:
+        if s and s not in ordered:
+            ordered.append(s)
+
+    last_err = None
+    for slug in ordered:
+        try:
+            body = _http_post_json(FUN_API_URL, {"category": slug}, timeout=FUN_TIMEOUT)
+            if not body:
+                continue
+            try:
+                parsed = json.loads(body)
+                ans = _extract_api_text(parsed)
+            except Exception:
+                ans = re.sub(r"<[^>]+>", " ", body).strip()
+            if ans and not _is_fun_error_text(ans):
+                _FUN_SLUG_CACHE[item_key] = slug
+                return ans
+        except Exception as e:
+            last_err = e
+    if last_err:
+        raise last_err
+    return None
+
+
+def build_fun_list_text():
+    lines = [
+        "🎭 𝗙𝘂𝗻 𝗠𝗲𝗻𝘂 • لیست سرگرمی‌های ربات",
+        DIV,
+    ]
+    for item in FUN_ITEMS:
+        lines.append(f"┊ {item['icon']} {item['title']}")
+    lines.extend([
+        DIV,
+        "💡 برای اجرا کافیست نام هر سرگرمی را مستقیم در گروه بفرستید.",
+        "✨ مثال: جوک  |  فال  |  حدیث  |  چیستان  |  پ ن پ",
+    ])
+    return "\n".join(lines)
+
+
+# ==================== بازیابی سشن از متغیر محیطی ====================
+def restore_session_from_env(session_name: str):
+    """در صورت وجود SESSION_RP_B64، فایل نشست را بدون چاپ مقدار حساس در لاگ می‌سازد."""
+    b64 = os.getenv("SESSION_RP_B64", "").strip()
+    if not b64:
+        return
+    try:
+        if "," in b64 and b64.lower().startswith("data:"):
+            b64 = b64.split(",", 1)[1]
+        cleaned = "".join(b64.split())
+        raw_bytes = base64.b64decode(cleaned, validate=False)
+        if len(raw_bytes) < 64:
+            print("[Session] SESSION_RP_B64 too short; skipped.", flush=True)
+            return
+
+        targets = [Path(f"{session_name}.rp")]
+        if os.path.isdir("/data"):
+            targets.append(Path("/data") / f"{session_name}.rp")
+
+        for target in targets:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = target.with_suffix(".rp.tmp")
+            with open(tmp_path, "wb") as f:
+                f.write(raw_bytes)
+            os.replace(tmp_path, target)
+        print(f"[Session] Restored {session_name}.rp from SESSION_RP_B64.", flush=True)
+    except Exception as e:
+        print(f"[Session] Failed to decode SESSION_RP_B64: {type(e).__name__}", flush=True)
+
+
+def resolve_client_session_path(session_name: str) -> str:
+    """در صورت وجود Volume روی /data، نشست را مستقیم از /data می‌خواند تا بعد از Redeploy حفظ شود."""
+    if os.path.isdir("/data"):
+        vol_rp = Path("/data") / f"{session_name}.rp"
+        local_rp = Path(f"{session_name}.rp")
+        if not vol_rp.exists() and local_rp.exists():
+            try:
+                vol_rp.write_bytes(local_rp.read_bytes())
+            except Exception:
+                pass
+        if vol_rp.exists():
+            return str(Path("/data") / session_name)
+    return session_name
 
 
 # ==================== ابزارهای کمکی ====================
@@ -171,6 +445,7 @@ def extract_voice_chat_id(res):
 async def run_download_with_timeout(fn, *args, timeout=None):
     return await asyncio.to_thread(fn, *args)
 
+
 async def fetch_replied_message(client, chat_guid, replied_msg_id):
     if not client or not chat_guid or not replied_msg_id:
         return None
@@ -198,16 +473,16 @@ async def get_replied_user_guid(client, chat_guid, replied_msg):
     return (rmsg.get("author_object_guid") or rmsg.get("author_guid")) if rmsg else None
 
 
-# ==================== رابط کاربری (فریم‌ها، تقویم و راهنما) ====================
-def _make_bar(value, max_val=100, length=6, fill="▰", empty="▱"):
+# ==================== رابط کاربری (فریم Ultra، تقویم و راهنما) ====================
+def _make_bar(value, max_val=100, length=8, fill="▰", empty="▱"):
     pct = max(0, min(100, int((value / max_val) * 100))) if max_val > 0 else 0
     filled = max(0, min(length, int(round((pct / 100) * length))))
     return fill * filled + empty * (length - filled), pct
 
 
-def _make_timeline(elapsed, duration, length=10):
+def _make_timeline(elapsed, duration, length=12):
     if not duration or duration <= 0:
-        return "━━●───────", 0
+        return "━━●─────────", 0
     ratio = max(0.0, min(1.0, elapsed / duration))
     pct = int(round(ratio * 100))
     pos = min(length - 1, int(round(ratio * (length - 1))))
@@ -215,37 +490,36 @@ def _make_timeline(elapsed, duration, length=10):
 
 
 def build_progress_text(title, source, elapsed, duration, status="در حال پخش ▶️"):
-    prog_bar, pct = _make_timeline(elapsed, duration, length=10)
+    prog_bar, pct = _make_timeline(elapsed, duration, length=12)
     vol_val = int(getattr(player, "volume", 100))
-    vol_bar, _ = _make_bar(min(vol_val, 100))
-    bass_bar, bass_pct = _make_bar(getattr(player, "bass", 0))
-    treble_bar, treble_pct = _make_bar(getattr(player, "treble", 0))
+    vol_bar, _ = _make_bar(min(vol_val, 100), length=8)
+    bass_bar, bass_pct = _make_bar(getattr(player, "bass", 0), length=8)
+    treble_bar, treble_pct = _make_bar(getattr(player, "treble", 0), length=8)
 
     repeat_fa = {"off": "خاموش", "track": "تک‌آهنگ", "list": "لیست"}.get(getattr(player, "repeat", "off"), "خاموش")
     queue_len = len(getattr(player, "queue", []))
     speed = getattr(player, "speed", 1.0)
-    quality = getattr(player, "quality", 320)
+    quality = max(320, int(getattr(player, "quality", 320) or 320))
     is_8d = "8d" in str(source).lower() or "(8d)" in str(title).lower()
-    badge = "8D Surround 🎧" if is_8d else "Hi-Fi Stereo 🎵"
+    badge = "8D Studio Surround 🎧" if is_8d else "Hi-Res 320k Stereo 🎵"
     channel = os.getenv("CHANNEL_ID", "").strip()
     ch_line = f"\n📢 کانال رسمی: {channel}" if channel else ""
     dur_label = format_time(duration) if duration and duration > 0 else "LIVE"
 
     return (
-        f"🎧 𝗡𝗼𝘄 𝗣𝗹𝗮𝘆𝗶𝗻𝗴\n"
-        f"{DIV}\n"
+        f"╔══ 🎧 𝗨𝗹𝘁𝗿𝗮 𝗡𝗼𝘄 𝗣𝗹𝗮𝘆𝗶𝗻𝗴 ══╗\n"
         f"🎼 {title}\n"
-        f"◉ وضعیت: {status}\n"
-        f"◉ منبع: {source} • {badge}\n"
-        f"◉ خروجی: {quality}k • 48kHz • {speed}x\n"
-        f"◉ صف: {queue_len} آهنگ | تکرار: {repeat_fa}\n"
-        f"{DIV}\n"
-        f"🔊 ولوم: {vol_bar} {vol_val}%\n"
-        f"🥁 بیس: {bass_bar} {bass_pct}%\n"
-        f"✨ تریبل: {treble_bar} {treble_pct}%\n"
-        f"{DIV}\n"
-        f"{format_time(elapsed)} {prog_bar} {dur_label} ({pct}%)\n"
-        f"⇄   ◃◃   ||   ▹▹   ↻"
+        f"┠ وضعیت : {status}\n"
+        f"┠ منبع   : {source} • {badge}\n"
+        f"┠ کیفیت : {quality}kbps • 48kHz Stereo • {speed}x\n"
+        f"┠ صف     : {queue_len} آهنگ | تکرار: {repeat_fa}\n"
+        f"╟──────────────────────────╢\n"
+        f"🔊 ولوم  {vol_bar} {vol_val}%\n"
+        f"🥁 بیس    {bass_bar} {bass_pct}%\n"
+        f"✨ تریبل  {treble_bar} {treble_pct}%\n"
+        f"╟──────────────────────────╢\n"
+        f"⏱ {format_time(elapsed)} {prog_bar} {dur_label} ({pct}%)\n"
+        f"╚══ ⇄   ◃◃   ||   ▹▹   ↻ ══╝"
         f"{ch_line}"
     )
 
@@ -304,7 +578,7 @@ def build_subscription_text(chat_guid):
     )
 
 
-HELP_TEXT = f"""🎧 𝗠𝘂𝘀𝗶𝗰 𝗕𝗼𝘁 • راهنمای دستورات
+HELP_TEXT = f"""🎧 𝗠𝘂𝘀𝗶𝗰 𝗕𝗼𝘁 𝗨𝗹𝘁𝗿𝗮 • راهنمای دستورات
 {DIV}
 🎵 جست‌وجو و پخش
 ┊ پخش + نام یا لینک
@@ -330,7 +604,7 @@ HELP_TEXT = f"""🎧 𝗠𝘂𝘀𝗶𝗰 𝗕𝗼𝘁 • راهنمای دست
 ┊ پخش تصادفی
 ┊ تکرار آهنگ | تکرار لیست | لغو تکرار
 
-🎚 اکولایزر و صدا
+🎚 اکولایزر و صدا (320kbps)
 ┊ ولوم + عدد (1 تا 200)
 ┊ سرعت + عدد (1 تا 5)
 ┊ بیس / تریبل + عدد (0 تا 100)
@@ -340,13 +614,20 @@ HELP_TEXT = f"""🎧 𝗠𝘂𝘀𝗶𝗰 𝗕𝗼𝘁 • راهنمای دست
 🎤 ویس‌چت
 ┊ کال | جوین | خروج | قطع کال
 
-📁 لیست شخصی و مسابقه
-┊ لیست 1 تا 3 (ریپلای) | نمایش لیست
-┊ پاک لیست + شماره
-┊ شروع مسابقه | راهنمایی | امتیاز مسابقه
-┊ پایان مسابقه
+🎭 سرگرمی (وب‌سرویس)
+┊ لیست سرگرمی
+┊ جوک | حدیث | فال | فکت | دعا
+┊ دانستنی | دقت | داستان | چیستان
+┊ خاطره | پ ن پ
 
-⚙️ اطلاعات و مدیریت
+🗣 سخنگو هوشمند
+┊ سخنگو روشن | سخنگو خاموش
+┊ سخنگو باادب | سخنگو بی‌ادب
+┊ سانسور سخنگو روشن / خاموش
+┊ وضعیت سخنگو | بگو + متن
+
+🛡 ضد لینک و مدیریت
+┊ حذف لینک روشن / خاموش | وضعیت حذف لینک
 ┊ وضعیت | اشتراک | پینگ | مقام من
 ┊ روشن | خاموش | تغییر وضعیت
 ┊ تنظیم تارگت | تارگت من
@@ -373,6 +654,7 @@ async def live_progress_updater(client, chat_guid, message_id, title, source, du
     elapsed = float(max(0, base_offset or 0))
     last_tick = time.monotonic()
     last_rendered = ""
+    fail_streak = 0
     try:
         while True:
             now_mono = time.monotonic()
@@ -396,9 +678,10 @@ async def live_progress_updater(client, chat_guid, message_id, title, source, du
                 try:
                     await client.edit_message(chat_guid, message_id, text)
                     last_rendered = text
+                    fail_streak = 0
                 except Exception:
-                    pass
-            await asyncio.sleep(5)
+                    fail_streak = min(fail_streak + 1, 4)
+            await asyncio.sleep(3 + fail_streak * 2)
     except asyncio.CancelledError:
         stopped_text = build_progress_text(title, source, elapsed, duration, status="متوقف شد ⏹")
         if stopped_text != last_rendered:
@@ -460,7 +743,7 @@ async def restart_with_effects(client, chat_guid, reply, explicit_seek=None):
             bass=player.bass,
             treble=player.treble,
             seek_sec=seek_sec,
-            bitrate=f"{getattr(player, 'quality', 320)}k",
+            bitrate=f"{max(320, int(getattr(player, 'quality', 320) or 320))}k",
         )
         if not os.path.exists(fx_file) or os.path.getsize(fx_file) <= 1024:
             await reply("✕ خطا در پردازش افکت صوتی.")
@@ -476,7 +759,10 @@ async def restart_with_effects(client, chat_guid, reply, explicit_seek=None):
 
         await _close_vc_conn(state.get("player") or getattr(player, "vc_conn", None))
         player.position = seek_sec
-        player.vc_conn = await client.voice_chat_player(chat_guid, Path(fx_file))
+        player.vc_conn = await asyncio.wait_for(
+            client.voice_chat_player(chat_guid, Path(fx_file)),
+            timeout=20,
+        )
 
         try:
             for entry in os.scandir("downloads"):
@@ -598,12 +884,18 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
     if t == "وضعیت":
         st = "🟢 روشن" if db.data.get("active", True) else "🔴 خاموش"
         cur = player.current["title"] if player.current else "پخشی فعال نیست"
+        al_st = "فعال 🛡" if is_anti_link_enabled(chat_guid) else "خاموش 🔓"
+        sp_cfg = get_speaker_config(chat_guid)
+        sp_st = f"فعال ({'باادب' if sp_cfg['mode'] == 'polite' else 'بی‌ادب'})" if sp_cfg["enabled"] else "خاموش"
         return await reply(
             f"📊 وضعیت ربات\n{DIV}\n"
             f"◉ حالت: {st}\n"
             f"◉ در حال پخش: {cur}\n"
             f"◉ صف انتظار: {len(player.queue)} آهنگ\n"
-            f"◉ کیفیت خروجی: {player.quality}kbps"
+            f"◉ کیفیت خروجی: {player.quality}kbps\n"
+            f"◉ حذف لینک: {al_st}\n"
+            f"◉ سخنگو: {sp_st}\n"
+            f"◉ سرگرمی‌ها: {len(FUN_ITEMS)} بخش فعال (لیست سرگرمی)"
         )
 
     if t == "مقام من":
@@ -621,6 +913,43 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         channel = os.getenv("CHANNEL_ID", "").strip()
         extra = f"\n📢 کانال رسمی: {channel}" if channel else ""
         return await reply(f"🛠 سازنده ربات: {creator}{extra}")
+
+    # ---------- وب‌سرویس سرگرمی (لیست + دستورات تک‌تک) ----------
+    if t in ("لیست سرگرمی", "لیست سرگرمی ها", "لیست سرگرمی‌ها", "سرگرمی", "سرگرمی ها", "سرگرمی‌ها", "منوی سرگرمی"):
+        return await reply(build_fun_list_text())
+
+    if t.startswith("سرگرمی "):
+        sub_key = t[len("سرگرمی "):].strip().lower()
+        fun_item = FUN_ALIAS_MAP.get(sub_key)
+        if fun_item:
+            try:
+                ans = await asyncio.to_thread(ask_fun_api, fun_item["key"], fun_item["slugs"])
+                if ans:
+                    return await reply(f"{fun_item['icon']} {fun_item['title']}\n{DIV}\n{ans}")
+                return await reply(f"⚠️ پاسخی برای «{fun_item['title']}» از وب‌سرویس دریافت نشد.")
+            except Exception as e:
+                print(f"[FUN ERR] ({fun_item['key']}): {e}", flush=True)
+                return await reply("⚠️ وب‌سرویس سرگرمی موقتاً پاسخ نداد.")
+        elif sub_key:
+            try:
+                ans = await asyncio.to_thread(ask_fun_api, sub_key, (sub_key,))
+                if ans:
+                    return await reply(f"🎭 {sub_key}\n{DIV}\n{ans}")
+                return await reply("⚠️ این دسته در وب‌سرویس سرگرمی پیدا نشد؛ برای دیدن دستورات بنویسید: لیست سرگرمی")
+            except Exception as e:
+                print(f"[FUN ERR] ({sub_key}): {e}", flush=True)
+                return await reply("⚠️ وب‌سرویس سرگرمی موقتاً پاسخ نداد.")
+
+    fun_direct = FUN_ALIAS_MAP.get(t.lower())
+    if fun_direct:
+        try:
+            ans = await asyncio.to_thread(ask_fun_api, fun_direct["key"], fun_direct["slugs"])
+            if ans:
+                return await reply(f"{fun_direct['icon']} {fun_direct['title']}\n{DIV}\n{ans}")
+            return await reply(f"⚠️ پاسخی برای «{fun_direct['title']}» از وب‌سرویس دریافت نشد.")
+        except Exception as e:
+            print(f"[FUN ERR] ({fun_direct['key']}): {e}", flush=True)
+            return await reply("⚠️ وب‌سرویس سرگرمی موقتاً پاسخ نداد.")
 
     # ---------- جست‌وجو ----------
     if RE_SEARCH_CATALOG.match(t):
@@ -650,18 +979,18 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         query = RE_SEARCH_GOOGLE.sub("", t).strip()
         if not query:
             return await reply("⚠️ نام آهنگ را بعد از «سرچ گوگل» بنویسید.")
-        await reply(f"🌐 در حال جست‌وجو در گوگل برای «{query}» ...")
+        await reply(f"🌐 در حال جست‌وجوی سریع برای «{query}» ...")
         try:
             results = await asyncio.to_thread(search_google_web_music, query, 5)
             if not results:
-                return await reply(f"✕ نتیجه‌ای در گوگل برای «{query}» پیدا نشد.")
+                return await reply(f"✕ نتیجه‌ای برای «{query}» پیدا نشد.")
             player.last_search[user_guid] = results
-            lines = [f"🌐 نتایج گوگل برای «{query}»", DIV]
+            lines = [f"🌐 نتایج جست‌وجو برای «{query}»", DIV]
             for r in results:
                 dom = urllib.parse.urlparse(r.get("url") or "").netloc.replace("www.", "")
                 tag = f" ({dom})" if dom else ""
                 lines.append(f"{r['id']}. {r['title']}{tag}")
-            lines.append(f"{DIV}\n💡 برای دانلود و پخش، شماره نتیجه را ارسال کنید.")
+            lines.append(f"{DIV}\n💡 برای دانلود و پخش 320k، شماره نتیجه را ارسال کنید.")
             await reply("\n".join(lines))
         except Exception as e:
             await reply(f"✕ خطا در سرچ گوگل: {e}")
@@ -709,23 +1038,19 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
             return await reply("⚠️ نام آهنگ را بعد از دستور بنویسید.")
         results = []
         try:
-            from audio_engine import search_parssource_music
-            results = await asyncio.to_thread(search_parssource_music, query, 5, 1)
+            results = await asyncio.to_thread(search_parssource_music, query, 5, 1, False)
         except Exception:
             pass
         if not results:
-            try:
-                results = await asyncio.to_thread(search_gfw_music, query, 1)
-            except Exception:
-                pass
-        if not results:
-            results = await asyncio.to_thread(google_search_music, query, 1)
+            results = await asyncio.to_thread(google_search_music, query, 5)
         if not results:
             return await reply(f"✕ آهنگی با نام «{query}» پیدا نشد.")
+        player.last_search[user_guid] = results
         first = results[0]
-        await reply(f"✦ پیدا شد: {first['title']}\n⏳ در حال دانلود و آماده‌سازی پخش ...")
+        await reply(f"✦ پیدا شد: {first['title']}\n⏳ در حال دانلود با بالاترین کیفیت (320k) ...")
         try:
-            track = await run_download_with_timeout(download_audio, first.get("title") or query)
+            dl_target = first.get("url") if first.get("source") in ("Parssource", "YouTube", "GFw Music") else (first.get("title") or query)
+            track = await run_download_with_timeout(download_audio, dl_target, None, first.get("title") or query)
             await play_track_file(client, chat_guid, reply, track.get("file"), first.get("title") or track.get("title") or query, track.get("duration") or first.get("duration") or 0, source=track.get("source") or first.get("source") or "Music")
         except Exception as e:
             await reply(f"✕ خطا در پخش آهنگ: {e}")
@@ -741,9 +1066,9 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
             try:
                 src_name = item.get("source") or "YouTube"
                 item_url = item.get("url") or ""
-                is_8d_item = bool(item.get("is_8d") or src_name == "Parssource smusic")
+                is_8d_item = bool(item.get("is_8d"))
                 if is_8d_item:
-                    term = (item_url or item.get("title")) if (src_name in ("Parssource smusic", "YouTube") or ".mp3" in item_url.lower()) else (item.get("title") or item_url)
+                    term = (item_url or item.get("title")) if (src_name in ("Parssource", "Parssource smusic", "YouTube") or ".mp3" in item_url.lower()) else (item.get("title") or item_url)
                     track = await run_download_with_timeout(download_8d_audio, term)
                     display_title = item.get("title") or track.get("title") or term
                     if "(8d)" not in display_title.lower():
@@ -753,10 +1078,10 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
                     track = await run_download_with_timeout(download_from_google_result, item_url, item.get("title") or "", item.get("query") or "")
                     display_title = track.get("title") or item.get("title") or item.get("query") or "Google"
                     play_source = track.get("source") or "Google"
-                elif src_name == "YouTube" and item_url:
+                elif src_name in ("Parssource", "Parssource smusic", "YouTube", "GFw Music") and item_url:
                     track = await run_download_with_timeout(download_audio, item_url, None, item.get("title"))
                     display_title = item.get("title") or track.get("title") or item_url
-                    play_source = track.get("source") or "YouTube"
+                    play_source = track.get("source") or src_name
                 else:
                     term = item.get("title") or item_url
                     track = await run_download_with_timeout(download_audio, term)
@@ -789,9 +1114,9 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
                 orig_name = file_inline.get("file_name") or f"reply_{replied_msg}.mp3"
                 save_path = dl_dir / orig_name
                 try:
-                    await client.download(file_inline, save_as=str(save_path))
+                    await asyncio.wait_for(client.download(file_inline, save_as=str(save_path)), timeout=30)
                 except Exception:
-                    await client.download_file(file_inline, str(save_path))
+                    await asyncio.wait_for(client.download_file(file_inline, str(save_path)), timeout=30)
                 if not save_path.exists() or save_path.stat().st_size == 0:
                     return await reply("✕ دانلود فایل صوتی ریپلای‌شده ناموفق بود.")
                 return await play_track_file(client, chat_guid, reply, save_path, Path(orig_name).stem, int(file_inline.get("time") or 0), source="Rubika")
@@ -836,7 +1161,7 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         url = extract_first_url(query)
         if url and is_youtube_url(url):
             yt_url, yt_title, yt_dur, fb_query = url, "YouTube", 0, None
-            await reply("🎬 در حال دانلود مستقیم از لینک یوتیوب ...")
+            await reply("🎬 در حال دانلود سریع از لینک یوتیوب ...")
         else:
             await reply(f"🎬 در حال جست‌وجو در یوتیوب برای «{query}» ...")
             results = await asyncio.to_thread(search_youtube_music, query, 1)
@@ -846,7 +1171,7 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
             else:
                 first = results[0]
                 yt_url, yt_title, yt_dur, fb_query = first.get("url"), first.get("title") or query, first.get("duration") or 0, query
-                await reply(f"✦ پیدا شد: {yt_title}\n⏳ در حال دانلود و پخش ...")
+                await reply(f"✦ پیدا شد: {yt_title}\n⏳ در حال دانلود و پخش 320k ...")
         try:
             track = await run_download_with_timeout(download_audio, yt_url, None, fb_query)
             await play_track_file(client, chat_guid, reply, track.get("file"), track.get("title") or yt_title, track.get("duration") or yt_dur, source=track.get("source") or "YouTube")
@@ -866,15 +1191,15 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
                 track = await run_download_with_timeout(download_from_google_result, url, "", query)
                 title = track.get("title") or query
             else:
-                await reply(f"🌐 در حال جست‌وجوی مستقیم در گوگل برای «{query}» ...")
+                await reply(f"🌐 در حال جست‌وجوی سریع برای «{query}» ...")
                 results = await asyncio.to_thread(search_google_web_music, query, 5)
                 if not results:
-                    return await reply(f"✕ نتیجه‌ای در گوگل برای «{query}» پیدا نشد.")
+                    return await reply(f"✕ نتیجه‌ای برای «{query}» پیدا نشد.")
                 player.last_search[user_guid] = results
                 first = results[0]
                 dom = urllib.parse.urlparse(first.get("url") or "").netloc.replace("www.", "")
                 tag = f" ({dom})" if dom else ""
-                await reply(f"✦ پیدا شد: {first['title']}{tag}\n⏳ در حال استخراج و دانلود مستقیم MP3 ...")
+                await reply(f"✦ پیدا شد: {first['title']}{tag}\n⏳ در حال دانلود مستقیم 320k ...")
                 track = await run_download_with_timeout(download_first_from_google_results, results, query)
                 title = track.get("title") or first.get("title") or query
             await play_track_file(client, chat_guid, reply, track.get("file"), title, track.get("duration") or 0, source=track.get("source") or "Google")
@@ -907,11 +1232,11 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
                 track = await run_download_with_timeout(download_spotify_audio, url)
                 await play_track_file(client, chat_guid, reply, track.get("file"), track.get("title") or "Spotify", track.get("duration") or 0, source="Spotify")
             elif url and is_youtube_url(url):
-                await reply("🎬 در حال دانلود مستقیم از یوتیوب ...")
+                await reply("🎬 در حال دانلود سریع از یوتیوب ...")
                 track = await run_download_with_timeout(download_audio, url)
                 await play_track_file(client, chat_guid, reply, track.get("file"), track.get("title") or "YouTube", track.get("duration") or 0, source=track.get("source") or "YouTube")
             else:
-                await reply(f"⏳ در حال جست‌وجو و دانلود: «{query}»")
+                await reply(f"⏳ در حال جست‌وجو و دانلود 320k: «{query}»")
                 track = await run_download_with_timeout(download_audio, query)
                 await play_track_file(client, chat_guid, reply, track.get("file"), track.get("title") or query, track.get("duration") or 0, source=track.get("source") or "Music")
         except Exception as e:
@@ -1122,7 +1447,10 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
             if not vc_id:
                 return await reply("⚠️ ویس‌چت فعالی یافت نشد؛ ابتدا دستور «کال» را ارسال کنید.")
             if player.current and player.current.get("file") and os.path.exists(player.current["file"]):
-                player.vc_conn = await client.voice_chat_player(chat_guid, Path(player.current["file"]))
+                player.vc_conn = await asyncio.wait_for(
+                    client.voice_chat_player(chat_guid, Path(player.current["file"])),
+                    timeout=20,
+                )
                 return await reply("✓ اتصال به ویس‌چت برقرار و پخش آغاز شد.")
             return await reply("ℹ️ ویس‌چت آماده است؛ برای شروع پخش بنویسید: پخش + نام آهنگ")
         except Exception as e:
@@ -1152,6 +1480,88 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
 
     if t in ("میوت همه", "آنمیوت همه"):
         return await reply(f"🎤 دستور «{t}» ثبت شد.")
+
+    # ---------- ضد لینک (حذف لینک) ----------
+    if t in ("حذف لینک روشن", "ضد لینک روشن", "قفل لینک روشن"):
+        if not (is_owner(user_guid) or db.is_admin(user_guid)):
+            return await reply("⛔️ این دستور فقط برای ادمین‌ها و مالک گروه مجاز است.")
+        set_anti_link_enabled(chat_guid, True)
+        return await reply("🛡 سیستم حذف لینک فعال شد؛ لینک‌های ارسالی کاربران عادی به‌صورت خودکار حذف می‌شوند.")
+    if t in ("حذف لینک خاموش", "ضد لینک خاموش", "قفل لینک خاموش"):
+        if not (is_owner(user_guid) or db.is_admin(user_guid)):
+            return await reply("⛔️ این دستور فقط برای ادمین‌ها و مالک گروه مجاز است.")
+        set_anti_link_enabled(chat_guid, False)
+        return await reply("🔓 سیستم حذف لینک غیرفعال شد.")
+    if t in ("وضعیت حذف لینک", "حذف لینک"):
+        state_fa = "فعال 🛡" if is_anti_link_enabled(chat_guid) else "غیرفعال 🔓"
+        return await reply(f"🔗 وضعیت حذف لینک در این گروه: {state_fa}\n💡 دستورات: حذف لینک روشن / حذف لینک خاموش")
+
+    # ---------- سخنگو هوشمند (api-speaker.php) ----------
+    if t in ("سخنگو روشن", "روشن کردن سخنگو"):
+        if not (is_owner(user_guid) or db.is_admin(user_guid)):
+            return await reply("⛔️ این دستور فقط برای ادمین‌ها و مالک گروه مجاز است.")
+        cfg = update_speaker_config(chat_guid, enabled=True)
+        mode_fa = "باادب 😊" if cfg["mode"] == "polite" else "بی‌ادب 😈"
+        res_fa = "روشن" if cfg["restric"] else "خاموش"
+        return await reply(f"🗣 سخنگو گروه فعال شد!\n◉ حالت: {mode_fa}\n◉ سانسور: {res_fa}")
+
+    if t in ("سخنگو خاموش", "خاموش کردن سخنگو"):
+        if not (is_owner(user_guid) or db.is_admin(user_guid)):
+            return await reply("⛔️ این دستور فقط برای ادمین‌ها و مالک گروه مجاز است.")
+        update_speaker_config(chat_guid, enabled=False)
+        return await reply("🔇 سخنگو خودکار گروه خاموش شد.")
+
+    if t in ("سخنگو باادب", "سخنگو با ادب"):
+        if not (is_owner(user_guid) or db.is_admin(user_guid)):
+            return await reply("⛔️ این دستور فقط برای ادمین‌ها و مالک گروه مجاز است.")
+        update_speaker_config(chat_guid, mode="polite")
+        return await reply("😊 حالت سخنگو روی «باادب» (polite) تنظیم شد.")
+
+    if t in ("سخنگو بی‌ادب", "سخنگو بی ادب"):
+        if not (is_owner(user_guid) or db.is_admin(user_guid)):
+            return await reply("⛔️ این دستور فقط برای ادمین‌ها و مالک گروه مجاز است.")
+        update_speaker_config(chat_guid, mode="rude")
+        return await reply("😈 حالت سخنگو روی «بی‌ادب» (rude) تنظیم شد.")
+
+    if t in ("سانسور سخنگو روشن", "سخنگو سانسور روشن"):
+        if not (is_owner(user_guid) or db.is_admin(user_guid)):
+            return await reply("⛔️ این دستور فقط برای ادمین‌ها و مالک گروه مجاز است.")
+        update_speaker_config(chat_guid, restric=True)
+        return await reply("🔒 سانسور سخنگو فعال شد (restric: true).")
+
+    if t in ("سانسور سخنگو خاموش", "سخنگو سانسور خاموش"):
+        if not (is_owner(user_guid) or db.is_admin(user_guid)):
+            return await reply("⛔️ این دستور فقط برای ادمین‌ها و مالک گروه مجاز است.")
+        update_speaker_config(chat_guid, restric=False)
+        return await reply("🔓 سانسور سخنگو غیرفعال شد (restric: false).")
+
+    if t in ("وضعیت سخنگو", "سخنگو"):
+        cfg = get_speaker_config(chat_guid)
+        en_fa = "فعال 🟢" if cfg["enabled"] else "خاموش 🔴"
+        mode_fa = "باادب (polite)" if cfg["mode"] == "polite" else "بی‌ادب (rude)"
+        res_fa = "روشن 🔒" if cfg["restric"] else "خاموش 🔓"
+        return await reply(
+            f"🗣 وضعیت سخنگو\n{DIV}\n"
+            f"◉ پاسخ خودکار: {en_fa}\n"
+            f"◉ حالت: {mode_fa}\n"
+            f"◉ سانسور: {res_fa}\n"
+            f"{DIV}\n"
+            f"💡 دستورات:\nسخنگو روشن / خاموش\nسخنگو باادب / بی‌ادب\nسانسور سخنگو روشن / خاموش\nبگو + متن"
+        )
+
+    m_sp = RE_SPEAKER_MANUAL.match(t)
+    if m_sp:
+        prompt_text = m_sp.group(1).strip()
+        if prompt_text:
+            cfg = get_speaker_config(chat_guid)
+            try:
+                ans = await asyncio.to_thread(ask_speaker_api, prompt_text, cfg["mode"], cfg["restric"])
+                if ans:
+                    return await reply(ans)
+                return await reply("⚠️ پاسخی از وب‌سرویس سخنگو دریافت نشد.")
+            except Exception as e:
+                print(f"[SPEAKER ERR] {e}", flush=True)
+                return await reply("⚠️ وب‌سرویس سخنگو موقتاً پاسخ نداد.")
 
     # ---------- مدیریت (مالک و ادمین) ----------
     if t == "تغییر وضعیت" and db.is_admin(user_guid):
@@ -1236,15 +1646,44 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
         db.save()
         return await reply("✓ ویس مالک خاموش شد.")
 
+    # ---------- پاسخ خودکار سخنگو برای پیام‌های عادی گروه ----------
+    sp_cfg = get_speaker_config(chat_guid)
+    if (
+        sp_cfg["enabled"]
+        and 1 <= len(t) <= 300
+        and not t.isdigit()
+        and not RE_LINK_DETECT.search(t)
+    ):
+        now_mono = time.monotonic()
+        if (now_mono - SPEAKER_COOLDOWN.get(chat_guid, 0.0)) >= 1.5:
+            SPEAKER_COOLDOWN[chat_guid] = now_mono
+            try:
+                ans = await asyncio.to_thread(ask_speaker_api, t, sp_cfg["mode"], sp_cfg["restric"])
+                if ans:
+                    return await reply(ans)
+            except Exception as e:
+                print(f"[AUTO-SPEAKER ERR] {e}", flush=True)
+
 
 # ==================== اجرای اصلی و HTTP Polling ====================
 if __name__ == "__main__":
     from rubpy import Client
 
-    session_name = os.getenv("SESSION_NAME", "music_bot")
+    session_name = os.getenv("SESSION_NAME", "music_bot").strip() or "music_bot"
+    restore_session_from_env(session_name)
+    client_session_path = resolve_client_session_path(session_name)
     TARGET_GROUP_GUID = os.getenv("TARGET_GROUP_GUID", "").strip()
 
     async def poll_loop(client):
+        global BOT_SELF_GUID
+        try:
+            me = to_plain_dict(await client.get_me()) or {}
+            BOT_SELF_GUID = find_key_recursive(me, ("user_guid", "object_guid"))
+            if BOT_SELF_GUID:
+                print("[Bot] Self GUID detected.", flush=True)
+        except Exception:
+            BOT_SELF_GUID = None
+
         last_ids = {}
         print("Bot is running in HTTP Polling mode...", flush=True)
         while True:
@@ -1285,14 +1724,59 @@ if __name__ == "__main__":
                             if not is_newer:
                                 continue
                             last_ids[chat_guid] = mid
+
+                            if mid in SENT_MSG_IDS:
+                                continue
+
                             text = msg.get("text")
                             author = msg.get("author_object_guid") or msg.get("author_guid")
                             if not text:
                                 continue
 
+                            is_self_msg = bool(BOT_SELF_GUID and author and str(author).lower() == str(BOT_SELF_GUID).lower())
+
+                            # حذف خودکار لینک کاربران عادی قبل از هر پردازشی
+                            if not is_self_msg and is_anti_link_enabled(chat_guid) and RE_LINK_DETECT.search(str(text)):
+                                if not (is_creator(author) or is_owner(author) or db.is_admin(author)):
+                                    async def _del_link(cg=chat_guid, m_id=mid):
+                                        try:
+                                            await client.delete_messages(cg, [str(m_id)])
+                                        except Exception:
+                                            try:
+                                                await client.delete_messages(cg, [int(m_id)])
+                                            except Exception as del_err:
+                                                print(f"[ANTI-LINK ERR] {del_err}", flush=True)
+                                    asyncio.create_task(_del_link())
+                                    continue
+
+                            # جلوگیری از پاسخ سخنگو به پیام‌های خود ربات (اجازه اجرای دستورات روی سلف)
+                            if is_self_msg:
+                                t_chk = fa_to_en_digits(text.strip())
+                                is_known_cmd = (
+                                    t_chk.lower() in FUN_ALIAS_MAP
+                                    or t_chk.startswith((
+                                        "پخش", "سرچ", "یوتیوب", "اسپاتیفای", "گوگل", "دیزر", "آیتونز",
+                                        "شارژ", "لغو شارژ", "اشتراک", "وضعیت", "راهنما", "پینگ", "مقام", "سازنده",
+                                        "مکث", "ادامه", "توقف", "بعدی", "قبلی", "از اول", "جلو", "عقب", "صف", "تاریخچه",
+                                        "ولوم", "سرعت", "بیس", "تریبل", "تربل", "کیفیت", "ریست",
+                                        "کال", "جوین", "خروج", "قطع کال", "لیست", "پاک لیست",
+                                        "حذف لینک", "ضد لینک", "قفل لینک", "سخنگو", "سانسور سخنگو", "بگو",
+                                        "سرگرمی", "منوی سرگرمی",
+                                        "روشن", "خاموش", "فعال", "غیرفعال", "تغییر وضعیت", "تنظیم تارگت", "تارگت",
+                                        "ادمین", "لغو ادمین", "ویژه", "حذف ویژه", "فایل آهنگ", "موزیک رندوم",
+                                    ))
+                                    or t_chk.isdigit()
+                                )
+                                if not is_known_cmd:
+                                    continue
+
                             async def _run_cmd(cg=chat_guid, r_to=mid, txt=text, auth=author, rmid=msg.get("reply_to_message_id")):
                                 async def _reply(content):
-                                    return await client.send_message(cg, content, reply_to_message_id=r_to)
+                                    res = await client.send_message(cg, content, reply_to_message_id=r_to)
+                                    sent_id = (res.get("message_id") if isinstance(res, dict) else getattr(res, "message_id", None))
+                                    if sent_id:
+                                        SENT_MSG_IDS.append(str(sent_id))
+                                    return res
                                 try:
                                     await handle_command(_reply, txt, auth, replied_msg=rmid, chat_guid=cg, client=client)
                                 except Exception as cmd_err:
@@ -1321,7 +1805,7 @@ if __name__ == "__main__":
         server.serve_forever()
 
     async def main():
-        async with Client(name=session_name) as client:
+        async with Client(name=client_session_path) as client:
             await poll_loop(client)
 
     threading.Thread(target=start_keep_alive_server, daemon=True).start()
