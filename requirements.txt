@@ -1,0 +1,7 @@
+rubpy
+yt-dlp
+bgutil-ytdlp-pot-provider
+requests
+aiohttp
+aiortc
+pytubefix
