@@ -520,7 +520,10 @@ async def play_track_file(client, chat_guid, reply, file_path, title, duration=0
         return await reply(f"▶️ آماده پخش: {title}")
 
     try:
-        player.vc_conn = await client.voice_chat_player(chat_guid, Path(file_path))
+        player.vc_conn = await asyncio.wait_for(
+            client.voice_chat_player(chat_guid, Path(file_path)),
+            timeout=20,
+        )
     except Exception as vc_err:
         await reply(f"⚠️ فایل آماده شد اما اتصال به ویس‌چت ناموفق بود:\n{vc_err}")
 
@@ -529,7 +532,12 @@ async def play_track_file(client, chat_guid, reply, file_path, title, duration=0
 
     if SEND_AUDIO_FILE.get(chat_guid, True) and source != "Rubika":
         try:
-            await client.send_music(chat_guid, str(file_path), caption=f"🎵 {title}")
+            await asyncio.wait_for(
+                client.send_music(chat_guid, str(file_path), caption=f"🎵 {title}"),
+                timeout=25,
+            )
+        except asyncio.TimeoutError:
+            print("Send Music Timeout (messenger CDN unreachable from server IP)", flush=True)
         except Exception as send_err:
             print("Send Music Error:", send_err, flush=True)
 
@@ -701,9 +709,15 @@ async def handle_command(reply, text, user_guid, replied_msg=None, chat_guid=Non
             return await reply("⚠️ نام آهنگ را بعد از دستور بنویسید.")
         results = []
         try:
-            results = await asyncio.to_thread(search_gfw_music, query, 1)
+            from audio_engine import search_parssource_music
+            results = await asyncio.to_thread(search_parssource_music, query, 5, 1)
         except Exception:
             pass
+        if not results:
+            try:
+                results = await asyncio.to_thread(search_gfw_music, query, 1)
+            except Exception:
+                pass
         if not results:
             results = await asyncio.to_thread(google_search_music, query, 1)
         if not results:
