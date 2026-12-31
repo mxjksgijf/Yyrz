@@ -634,8 +634,8 @@ def search_youtube_music(query, max_results=5):
 
 
 def google_search_music(query, max_results=5):
-    """جست‌وجوی عمومی (یوتیوب مستقیم -> GFw Music -> Deezer -> iTunes)."""
-    for fn in (search_youtube_music, search_gfw_music, search_deezer_music, search_itunes_music):
+    """جست‌وجوی عمومی (Parssource smusic -> یوتیوب مستقیم -> GFw Music -> Deezer -> iTunes)."""
+    for fn in (search_parssource_music, search_youtube_music, search_gfw_music, search_deezer_music, search_itunes_music):
         try:
             res = fn(query, max_results=max_results)
             if res:
@@ -978,7 +978,7 @@ def _parse_google_html(page_html, orig_query, max_results=5):
 
 
 def search_google_web_music(query, max_results=5):
-    """جست‌وجوی مستقیم و انحصاری در خود گوگل (google.com/search) بدون هیچ وب‌سرویسی."""
+    """جست‌وجوی موزیک با اولویت وب‌سرویس Parssource smusic و فال‌بک مستقیم گوگل."""
     orig = (query or "").strip()
     if not orig:
         return []
@@ -987,6 +987,28 @@ def search_google_web_music(query, max_results=5):
     cached = _GOOGLE_SEARCH_CACHE.get(key)
     if cached and cached[0] > now:
         return [dict(x) for x in cached[1]]
+
+    # اولویت ۱: وب‌سرویس Parssource smusic
+    try:
+        ps = search_parssource_music(orig, limit=max_results, page=1)
+        if ps:
+            mapped = []
+            for i, item in enumerate(ps[:max_results], 1):
+                mapped.append({
+                    "id": i,
+                    "title": item.get("title") or orig,
+                    "url": item.get("url") or "",
+                    "duration": int(item.get("duration") or 0),
+                    "source": "Parssource smusic",
+                    "query": orig,
+                    "is_8d": False,
+                })
+            if len(_GOOGLE_SEARCH_CACHE) >= 128:
+                _GOOGLE_SEARCH_CACHE.clear()
+            _GOOGLE_SEARCH_CACHE[key] = (now + 300, [dict(x) for x in mapped])
+            return mapped
+    except Exception:
+        pass
 
     q_enc = urllib.parse.quote(_build_google_query(orig), safe="")
     num = max(10, int(max_results) * 2)
@@ -1237,7 +1259,7 @@ def download_spotify_audio(query_or_url, out_path=None):
 
 
 # ==================== بخش 8D (Parssource + FFmpeg Fallback) ====================
-PARSSOURCE_SMUSIC_API = os.getenv("PARSSOURCE_SMUSIC_API", "https://apis.parssource.ir/smusic/").strip()
+PARSSOURCE_SMUSIC_API = os.getenv("PARSSOURCE_SMUSIC_API", "https://apis.parssource.ir/smusic/").strip().rstrip("/") + "/"
 PARSSOURCE_8D_API = os.getenv("PARSSOURCE_8D_API", "https://apis.parssource.ir/audio-8D/").strip()
 PARSSOURCE_TIMEOUT = float(os.getenv("PARSSOURCE_TIMEOUT", "7") or 7)
 _PARSSOURCE_DOWN_UNTIL = 0.0
@@ -1249,7 +1271,7 @@ def _parssource_ok():
 
 def _mark_parssource_down():
     global _PARSSOURCE_DOWN_UNTIL
-    _PARSSOURCE_DOWN_UNTIL = time.time() + 300
+    _PARSSOURCE_DOWN_UNTIL = time.time() + 30
 
 
 def _extract_parssource_link(item):
